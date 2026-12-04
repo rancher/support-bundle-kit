@@ -47,6 +47,7 @@ jobs:
           tags: ${{ env.imageName }}:${{ inputs.release-tag-name }}
 
       - name: Publish ${{ env.imageName }} image
+        id: publish
         if: ${{ inputs.push == true }}
         uses: harvester/harvester-actions/actions/build-and-publish@a3d39c75b30420c5d4e2ce504a410c98a066ca79 # main
         with:
@@ -56,6 +57,78 @@ jobs:
           registries: ${{ inputs.release && 'docker-io,staging,prime' || 'auto' }}
           dockerfile: package/Dockerfile
           image: ${{ env.imageName }}
+
+      # build-and-publish already signs the staging and prime images; only the
+      # Docker Hub image is signed here.
+      - name: Install Cosign
+        if: ${{ steps.publish.outputs.use-docker-io == 'true' }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Sign the pushed image index by digest with keyless Cosign, following
+      # harvester/harvester-actions publish-prime-image. --sign-container-identity
+      # is omitted: it has no effect with the Cosign v3 bundle format and OCI
+      # referrers, and the image is pushed straight to its final name.
+      # build-and-publish does not expose the Docker Hub digest, so it is read
+      # from the tag that was just pushed.
+      - id: sign
+        name: Sign Docker Hub image
+        if: ${{ steps.publish.outputs.use-docker-io == 'true' }}
+        env:
+          IMAGE: docker.io/rancher/${{ env.imageName }}
+          TAG: ${{ steps.publish.outputs.tag }}
+        run: |
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid image digest '${digest}'; refusing to sign" >&2
+            exit 1
+          fi
+
+          image_ref="${IMAGE}@${digest}"
+          for attempt in 1 2 3; do
+            if cosign sign \
+              --oidc-provider=github-actions \
+              --yes \
+              "${image_ref}"; then
+              break
+            fi
+
+            if [[ "${attempt}" == 3 ]]; then
+              echo "Failed to sign ${image_ref}" >&2
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          echo "image_ref=${image_ref}" >>"$GITHUB_OUTPUT"
+
+      - name: Verify Docker Hub image signature
+        if: ${{ steps.publish.outputs.use-docker-io == 'true' }}
+        env:
+          IMAGE_REF: ${{ steps.sign.outputs.image_ref }}
+          # This is a reusable workflow, so the certificate identity is this
+          # file (job_workflow_ref), not the caller's github.workflow_ref.
+          IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/template-build.yml@${{ github.ref }}
+        # Docker Hub lists a new OCI referrer only after a delay, so cosign
+        # reports "no signatures found" until the signature shows up: retry
+        # for up to about 3 minutes.
+        run: |
+          for attempt in $(seq 1 12); do
+            if cosign verify \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "${IDENTITY}" \
+              "${IMAGE_REF}" >/dev/null; then
+              echo "Signed and verified ${IMAGE_REF}"
+              exit 0
+            fi
+
+            if [[ "${attempt}" == 12 ]]; then
+              echo "Failed to verify the signature of ${IMAGE_REF}" >&2
+              exit 1
+            fi
+
+            sleep 15
+          done
 
       - name: Prepare artifacts for the release
         if: ${{ startsWith(github.ref, 'refs/tags/') && inputs.release }}
