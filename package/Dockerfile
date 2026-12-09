@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7.0
 
-FROM registry.suse.com/bci/bci-base:15.7@sha256:28ff39dd17a046d8ad7688079c72263ec2157db3a16b5eae4ba9b47adaa1f951
+FROM registry.suse.com/bci/bci-base:15.7@sha256:85bd41bf8caca6d63368e09256bc1b7445bbee99df4b5dc248005a89024201d2
 
 ARG TARGETPLATFORM
 
